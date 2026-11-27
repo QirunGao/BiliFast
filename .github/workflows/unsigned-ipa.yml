@@ -1,0 +1,114 @@
+name: Unsigned IPA Release
+run-name: Unsigned IPA build ${{ github.run_number }}
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/unsigned-ipa.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUNDLE_ID: com.kaichuan.bilifast
+  FLUTTER_VERSION: 3.47.7
+  XCODE_VERSION: "26.6"
+  XCODE_BUILD: 17F113
+  UPSTREAM_SHA: "8e46b4657d2b3f2e751d598c4b77bd5eb5530763"
+  BUILD_NAME: "1.5.0"
+  BUILD_NUMBER: ${{ github.run_number }}
+
+jobs:
+  sideload:
+    name: Build unsigned IPA
+    if: github.repository == 'QirunGao/BiliFast'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: KaiC5504/BiliFast
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
+      - name: Toolchain
+        run: |
+          xcode="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [ ! -d "$xcode" ]; then
+            echo "Xcode $XCODE_VERSION isn't on this image any more."
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          if ! xcodebuild -version | grep -q "Build version $XCODE_BUILD"; then
+            echo "Xcode_$XCODE_VERSION.app is now $(xcodebuild -version | tr '\n' ' ')"
+            exit 1
+          fi
+
+      - name: Build the unsigned IPA
+        run: |
+          case "$BUILD_NUMBER" in
+            ''|*[!0-9]*) echo "GitHub Actions gave no build number: '$BUILD_NUMBER'"; exit 1 ;;
+          esac
+          flutter build ios --release --no-codesign \
+            --build-name="$BUILD_NAME" \
+            --build-number="$BUILD_NUMBER"
+          app=build/ios/iphoneos/Runner.app
+          if [ ! -d "$app" ]; then
+            echo "no $app"
+            exit 1
+          fi
+          if [ -e "$app/embedded.mobileprovision" ]; then
+            echo "the unsigned app carries a provisioning profile"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/BiliFast-$BUILD_NAME-$BUILD_NUMBER.ipa" Payload)
+
+      - name: Check app metadata
+        run: |
+          info=build/ios/iphoneos/Runner.app/Info.plist
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$info")" = "$BUNDLE_ID"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$info")" = "$BUILD_NAME"
+          test "$(plutil -extract CFBundleVersion raw -o - "$info")" = "$BUILD_NUMBER"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-ipa
+          path: ${{ runner.temp }}/BiliFast-*.ipa
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: Publish unsigned IPA
+    needs: sideload
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-ipa
+          path: ipa
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ipa="ipa/BiliFast-$BUILD_NAME-$BUILD_NUMBER.ipa"
+          test -s "$ipa"
+          gh release create "unsigned-v$BUILD_NAME-$BUILD_NUMBER" "$ipa" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$UPSTREAM_SHA" \
+            --title "BiliFast $BUILD_NAME ($BUILD_NUMBER) — unsigned IPA" \
+            --notes "Unsigned Release IPA for self-signing. Upstream source: https://github.com/KaiC5504/BiliFast/commit/$UPSTREAM_SHA"
